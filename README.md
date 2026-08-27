@@ -75,6 +75,33 @@ A live preview is generated for every pull request via the Deploy to Cloudflare 
    npm run deploy
    ```
 
+## Quickstart verification (copy/paste)
+
+Use this flow to confirm the template is working end-to-end in a new environment.
+
+1. Start local dev:
+
+   ```bash
+   npm run dev
+   ```
+
+2. In another terminal, hit core surfaces:
+
+   ```bash
+   curl -sS http://127.0.0.1:8787/llms.txt | sed -n '1,30p'
+   curl -sS http://127.0.0.1:8787/index.json | jq '.protocol, .pages[0].slug'
+   curl -sS http://127.0.0.1:8787/getting-started.md | sed -n '1,40p'
+   curl -sS http://127.0.0.1:8787/robots.txt | sed -n '1,40p'
+   ```
+
+3. Confirm expected signals:
+   - `/llms.txt` includes `## Pages` and links ending in `.md`
+   - `/index.json` includes `protocol: "agent-visibility/0.1"`
+   - `/:slug.md` includes `## Source`
+   - `/robots.txt` contains `User-agent: GPTBot` and `Content-Signal:`
+
+If these checks pass, your content is visible through all major surfaces from one store.
+
 ## After it deploys
 
 The Worker is live immediately with the bundled sample content — no data source
@@ -126,6 +153,105 @@ Slugs must match `^[a-z0-9-]{1,63}$`, `url` must be `http(s)`, bodies are capped
 at 100 KB, and the store holds up to 100 resources. Call `POST /api/refresh`
 (also authenticated) to clear the cache and re-enrich from source.
 
+## End-to-end example scenarios
+
+### Scenario A: Replace sample content and verify projected surfaces
+
+1. Edit `src/lib/content.ts` and replace one sample page (for example `pricing`).
+2. Run `npm run dev`.
+3. Request the same page in multiple surfaces:
+
+   ```bash
+   curl -sS http://127.0.0.1:8787/pricing.md | sed -n '1,80p'
+   curl -sS http://127.0.0.1:8787/index.json | jq '.pages[] | select(.slug=="pricing")'
+   curl -sS http://127.0.0.1:8787/llms.txt | rg "pricing.md|Pricing"
+   ```
+
+4. Verify title/summary/topics are consistent across `.md`, `index.json`, and `llms.txt`.
+
+### Scenario B: Runtime publish through API (no code edit)
+
+1. Set admin token:
+
+   ```bash
+   npx wrangler secret put ADMIN_TOKEN
+   ```
+
+2. Publish a new page:
+
+   ```bash
+   curl -X POST http://127.0.0.1:8787/api/resources \
+     -H "authorization: Bearer $ADMIN_TOKEN" \
+     -H "content-type: application/json" \
+     -d '{"slug":"changelog","url":"https://example.com/changelog","title":"Changelog","body":"# Changelog\n\nv2.0 adds workflow templates."}'
+   ```
+
+3. Verify it appears everywhere:
+
+   ```bash
+   curl -sS http://127.0.0.1:8787/changelog.md | sed -n '1,80p'
+   curl -sS http://127.0.0.1:8787/index.json | jq '.pages[] | select(.slug=="changelog")'
+   curl -sS http://127.0.0.1:8787/llms.txt | rg "changelog.md|Changelog"
+   ```
+
+## Before/after visibility examples
+
+### Before: page readable by humans, weak for agents
+
+Raw page fragment:
+
+```html
+<h1>Pricing</h1>
+<p>Free, Pro, and Enterprise plans.</p>
+```
+
+An agent crawler sees page HTML, but no consistent machine-readable index, no canonical per-page markdown, and no explicit agent directives.
+
+### After: same content projected to agent surfaces
+
+`/llms.txt` (discoverability):
+
+```md
+## Pages
+- [Pricing](https://<origin>/pricing.md) — Acme has Free, Pro, and Enterprise plans.
+```
+
+`/index.json` (typed structure):
+
+```json
+{
+  "protocol": "agent-visibility/0.1",
+  "pages": [
+    {
+      "slug": "pricing",
+      "sources": {
+        "markdown": "https://<origin>/pricing.md",
+        "canonical": "https://example.com/pricing"
+      }
+    }
+  ]
+}
+```
+
+`/pricing.md` (groundable citation surface):
+
+```md
+# Pricing
+## Key points
+- Free $0
+- Pro $20/mo
+## Source
+- Canonical URL: https://example.com/pricing
+```
+
+`/robots.txt` (explicit policy):
+
+```txt
+User-agent: GPTBot
+Allow: /
+Content-Signal: ai-input=yes, search=yes, ai-train=no
+```
+
 ## Endpoints
 
 | Method | Path                                  | Description                                                  |
@@ -154,6 +280,61 @@ updates the cache in place; `POST /api/refresh` clears the cache so the next
 read re-enriches from source. If Workers AI is briefly unavailable, the Worker
 falls back to deterministic enrichment and caches that degraded result for only
 60 seconds so a transient outage can't poison your surfaces for the full TTL.
+
+## Troubleshooting
+
+### `401 Unauthorized` on `POST /api/resources` or `POST /api/refresh`
+
+Cause: `ADMIN_TOKEN` is unset or the bearer token does not match.
+
+Fix:
+
+```bash
+npx wrangler secret put ADMIN_TOKEN
+```
+
+Then send:
+
+```bash
+-H "authorization: Bearer $ADMIN_TOKEN"
+```
+
+### `400 Invalid slug` when publishing content
+
+Cause: slug is outside `^[a-z0-9-]{1,63}$`.
+
+Fix: use lowercase alphanumeric plus hyphen only, for example `release-notes`.
+
+### `/index.json` or `/llms.txt` is stale after updates
+
+Cause: KV cache is still warm inside `ENRICHMENT_CACHE_TTL`.
+
+Fix:
+
+```bash
+curl -X POST https://<your-worker>/api/refresh \
+  -H "authorization: Bearer $ADMIN_TOKEN"
+```
+
+### First request is slow
+
+Cause: cold cache triggers enrichment for all resources.
+
+Fix: make one warm-up request (for example `/index.json`) after deploy, or move enrichment to Queue/Cron for large sites.
+
+### Workers AI errors during enrichment
+
+Cause: model/service transient failures.
+
+Behavior: surfaces still render using deterministic fallback enrichment.
+
+Fix: retry request; verify your `AI_MODEL` value and account access. If issues persist, keep fallback enabled and investigate model availability.
+
+### `404` on `/:slug.md`
+
+Cause: slug is not present in the enriched store.
+
+Fix: check `/api/resources` for available slugs, then request `/<slug>.md` exactly.
 
 ## Known limitations
 
